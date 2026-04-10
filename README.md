@@ -40,8 +40,10 @@ HBM4, PIM, CXL 기술을 대상으로 내부 PDF 자료와 외부 웹 자료를 
 - Draft Generation Agent: 경쟁사 분석, TRL/위협 수준 판단, 보고서 초안 작성
 - Formatting Node: Markdown 및 PDF 결과물 생성
 
+
 ## Architecture
 
+```plaintext
                           ┌───────────────┐
                           │   User Query  │
                           └──────┬────────┘
@@ -64,20 +66,18 @@ HBM4, PIM, CXL 기술을 대상으로 내부 PDF 자료와 외부 웹 자료를 
                       ▼                       ▼
                  ┌────────────────────────────────┐
                  │        Supervisor (검증)        │
-                 │  - 데이터 검증                 │
-                 │  - 보고서 생성 요청            │
                  └──────────────┬─────────────────┘
                                 │
                                 ▼
                      ┌──────────────────────┐
                      │   Formatting Node    │
-                     │   (PDF 변환)         │
                      └──────────┬───────────┘
                                 │
                                 ▼
                          ┌───────────────┐
                          │      END      │
                          └───────────────┘
+```
 
 User Query  
 → Supervisor  
