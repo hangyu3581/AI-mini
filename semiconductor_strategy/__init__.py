@@ -1,0 +1,1 @@
+"""Semiconductor strategy report generator."""
