@@ -24,3 +24,12 @@ def get_search_api_key() -> str:
         if value:
             return value
     return ""
+
+
+def get_openai_api_key() -> str:
+    return os.environ.get("OPENAI_API_KEY", "").strip()
+
+
+def get_openai_model() -> str:
+    return os.environ.get("OPENAI_MODEL", "gpt-4.1-mini").strip() or "gpt-4.1-mini"
+

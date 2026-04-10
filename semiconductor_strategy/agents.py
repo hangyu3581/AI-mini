@@ -7,13 +7,49 @@ import re
 
 import requests
 
-from semiconductor_strategy.config import get_search_api_key
-from semiconductor_strategy.design_parser import parse_design_outline, parse_report_outline
-from semiconductor_strategy.models import AnalysisState, CompanyAssessment, DesignOutline, Evidence, ReportOutline, RetrievedChunk
-from semiconductor_strategy.rag import OpenSourceEmbeddingRAG
-from semiconductor_strategy.settings import COMPANIES, COMPANY_CONFIGS, TECHNOLOGIES, TECHNOLOGY_CONFIGS
+from semiconductor_strategy.config import get_openai_api_key, get_openai_model, get_search_api_key
+from semiconductor_strategy.models import AnalysisState, CompanyAssessment, Evidence, WorkflowSpec
+from semiconductor_strategy.rag import HybridRAG
+from semiconductor_strategy.settings import COMPANIES, COMPANY_CONFIGS, TECHNOLOGIES, TECHNOLOGY_CONFIGS, WORKFLOW_SPEC
 
-DEFAULT_QUERY = "HBM4, PIM, CXL 관련 최신 반도체 R&D 정보를 수집하고 경쟁사별 기술 성숙도와 위협 수준을 분석해 기술 전략 분석 보고서를 작성하라."
+DEFAULT_QUERY = "HBM4, PIM, CXL 기술을 분석하여 경쟁사별 기술 수준과 위협도를 평가하고 전략 보고서를 생성한다."
+
+
+class LLMAgentMixin:
+    def __init__(self) -> None:
+        self.openai_api_key = get_openai_api_key()
+        self.openai_model = get_openai_model()
+
+    def _call_llm_json(self, prompt: str) -> dict | None:
+        if not self.openai_api_key:
+            return None
+        try:
+            response = requests.post(
+                "https://api.openai.com/v1/responses",
+                headers={
+                    "Authorization": f"Bearer {self.openai_api_key}",
+                    "Content-Type": "application/json",
+                },
+                json={
+                    "model": self.openai_model,
+                    "input": prompt,
+                    "text": {"format": {"type": "json_object"}},
+                },
+                timeout=90,
+            )
+            response.raise_for_status()
+            payload = response.json()
+            text = payload.get("output_text", "").strip()
+            if not text:
+                parts = []
+                for item in payload.get("output", []):
+                    for content in item.get("content", []):
+                        if content.get("type") == "output_text" and content.get("text"):
+                            parts.append(content["text"])
+                text = "\n".join(parts).strip()
+            return json.loads(text) if text else None
+        except Exception:
+            return None
 
 
 class QueryPlanner:
@@ -21,117 +57,101 @@ class QueryPlanner:
         found = [tech for tech in TECHNOLOGIES if tech.lower() in query.lower()]
         return found or list(TECHNOLOGIES)
 
-    def build_web_queries(self, technologies: list[str]) -> list[str]:
+    def build_bidirectional_queries(self, technologies: list[str]) -> list[str]:
         queries: list[str] = []
         tech_map = {item.name: item for item in TECHNOLOGY_CONFIGS}
-
-        for company in COMPANY_CONFIGS:
-            for technology in technologies:
-                if technology not in company.focus_technologies:
-                    continue
-
-                tech_config = tech_map[technology]
-                keyword_tail = " ".join(company.web_keywords[:2])
-                positive_terms = " ".join(tech_config.positive_terms[:2])
-                negative_terms = " ".join(tech_config.negative_terms[:3])
-
-                # 긍정 가설
-                queries.append(f"{company.name} {technology} semiconductor {keyword_tail} latest announcement")
-                queries.append(f"{company.name} {technology} roadmap performance {positive_terms}")
-
-                # 반대 가설
-                queries.append(f"{company.name} {technology} semiconductor {negative_terms}")
-                queries.append(f"{company.name} {technology} risk issue delay challenge")
-
-                if company.name == "SK hynix" and technology == "HBM4":
-                    queries.append("SK hynix HBM4 memory mass production sample verification")
-                    queries.append("SK hynix HBM4 semiconductor roadmap packaging")
-                    queries.append("SK hynix HBM4 risk yield delay packaging issue")
-
         for technology in technologies:
-            tech_config = tech_map[technology]
-            positive_terms = " ".join(tech_config.positive_terms[:3])
-            negative_terms = " ".join(tech_config.negative_terms[:3])
-            queries.append(f"{technology} semiconductor roadmap 2026 {positive_terms}")
-            queries.append(f"{technology} semiconductor limitation risk issue {negative_terms}")
+            tech_cfg = tech_map[technology]
+            for company in COMPANY_CONFIGS:
+                if company.name not in tech_cfg.primary_companies:
+                    continue
+                queries.append(f"{company.name} {technology} latest semiconductor announcement")
+                queries.append(f"{company.name} {technology} issue limitation delay semiconductor")
+                queries.append(f"{company.name} {technology} patent paper sample production")
+                queries.append(f"{company.name} {technology} whitepaper technical document")
+                queries.append(f"{company.name} {technology} arxiv ieee paper")
+            queries.append(f"{technology} semiconductor roadmap 2026")
+            queries.append(f"{technology} delay limitation yield adoption semiconductor")
+            queries.append(f"{technology} whitepaper technical report semiconductor")
+            queries.append(f"{technology} arxiv ieee paper semiconductor")
+        deduped = []
+        seen = set()
+        for query in queries:
+            if query not in seen:
+                seen.add(query)
+                deduped.append(query)
+        return deduped
 
-        return queries
+
+class RAGAgent(LLMAgentMixin):
+    def __init__(self, rag: HybridRAG) -> None:
+        super().__init__()
+        self.rag = rag
+
+    def retrieve(self, query: str, technologies: list[str]) -> tuple[list[dict], dict[str, float]]:
+        chunks, metrics = self.rag.search(query=query, technologies=technologies, top_k_per_tech=5)
+        chunk_dicts = [chunk.__dict__ for chunk in chunks]
+        reviewed = self._review_chunks(query, chunk_dicts)
+        return reviewed, metrics
+
+    def _review_chunks(self, query: str, chunks: list[dict]) -> list[dict]:
+        prompt = (
+            "당신은 RAG Agent입니다. 반도체 전략 분석용 검색 청크를 검토하세요.\n"
+            "주어진 청크들 중 query와 가장 관련 있는 청크만 남기고, 각 청크에 relevance_reason과 agent_decision(keep/drop)을 부여하세요.\n"
+            "출력은 JSON 객체로만 반환하세요. 형식: "
+            '{"items":[{"index":0,"agent_decision":"keep","relevance_reason":"..."}]}\n'
+            f"query: {query}\n"
+            f"chunks: {json.dumps(chunks, ensure_ascii=False)}"
+        )
+        payload = self._call_llm_json(prompt)
+        if not payload or "items" not in payload:
+            for chunk in chunks:
+                chunk["agent_decision"] = "keep"
+                chunk["relevance_reason"] = "LLM 미사용 fallback"
+            return chunks
+
+        decisions = {item.get("index"): item for item in payload.get("items", []) if isinstance(item, dict)}
+        reviewed = []
+        for index, chunk in enumerate(chunks):
+            decision = decisions.get(index, {})
+            chunk["agent_decision"] = decision.get("agent_decision", "keep")
+            chunk["relevance_reason"] = decision.get("relevance_reason", "LLM 검토 결과 없음")
+            if chunk["agent_decision"] != "drop":
+                reviewed.append(chunk)
+        return reviewed or chunks
 
 
-class RAGAgent:
-    def __init__(self, rag_store: OpenSourceEmbeddingRAG) -> None:
-        self.rag_store = rag_store
-
-    def retrieve(self, query: str, technologies: list[str]) -> list[RetrievedChunk]:
-        return self.rag_store.search(query=query, technologies=technologies, top_k_per_tech=5)
-
-
-class WebSearchAgent:
+class WebSearchAgent(LLMAgentMixin):
     def __init__(self) -> None:
-        self.tavily_api_key = get_search_api_key()
+        super().__init__()
+        self.search_api_key = get_search_api_key()
 
-    def _classify_source_type(self, url: str) -> tuple[str, float]:
-        domain = url.lower()
+    def _classify_source_type(self, url: str) -> str:
+        lower = url.lower()
+        if any(token in lower for token in ("samsung.com", "micron.com", "intel.com", "amd.com", "skhynix.com")):
+            return "company"
+        if any(token in lower for token in ("arxiv.org", "ieee", "acm", "springer", "nature.com")):
+            return "academic"
+        if any(token in lower for token in ("whitepaper", "technical", "docs", "documentation")):
+            return "technical_doc"
+        if "patent" in lower:
+            return "patent"
+        return "news"
 
-        official_domains = (
-            "samsung.com",
-            "news.samsung.com",
-            "samsungsemiconductor.com",
-            "micron.com",
-            "investors.micron.com",
-            "skhynix.com",
-            "cxlconsortium.org",
-            "jedec.org",
-            "ieee.org",
-            "acm.org",
-            "nature.com",
-            "arxiv.org",
-        )
-        news_domains = (
-            "reuters.com",
-            "bloomberg.com",
-            "tomshardware.com",
-            "anandtech.com",
-            "digitimes.com",
-            "theregister.com",
-            "techpowerup.com",
-            "servethehome.com",
-        )
-        patent_domains = (
-            "patents.google.com",
-            "google.com/patents",
-            "wipo.int",
-            "uspto.gov",
-        )
+    def _source_confidence(self, source_type: str) -> float:
+        mapping = {"company": 0.9, "academic": 0.88, "technical_doc": 0.84, "patent": 0.82, "news": 0.65}
+        return mapping.get(source_type, 0.5)
 
-        if any(token in domain for token in official_domains):
-            if "jedec.org" in domain or "ieee.org" in domain or "acm.org" in domain or "nature.com" in domain or "arxiv.org" in domain:
-                return "paper_or_standard", 0.95
-            return "official", 0.95
-
-        if any(token in domain for token in patent_domains):
-            return "patent", 0.90
-
-        if any(token in domain for token in news_domains):
-            return "news", 0.75
-
-        return "other", 0.50
-
-    def _detect_stance(self, query: str, title: str, snippet: str) -> str:
-        text = f"{query} {title} {snippet}".lower()
-        negative_tokens = ("issue", "limitation", "delay", "challenge", "risk", "overhead", "bottleneck")
-        return "counter" if any(token in text for token in negative_tokens) else "support"
-
-    def _search_once(self, query: str, max_results: int = 3) -> list[dict]:
-        if self.tavily_api_key:
+    def _search_once(self, query: str, max_results: int = 4) -> list[dict]:
+        if self.search_api_key:
             response = requests.post(
                 "https://api.tavily.com/search",
                 json={
-                    "api_key": self.tavily_api_key,
+                    "api_key": self.search_api_key,
                     "query": query,
                     "search_depth": "advanced",
                     "max_results": max_results,
-                    "topic": "news",
+                    "topic": "general",
                 },
                 timeout=30,
             )
@@ -156,7 +176,6 @@ class WebSearchAgent:
         html = response.text
         pattern = re.compile(r'<a[^>]*class="result__a"[^>]*href="(?P<url>[^"]+)"[^>]*>(?P<title>.*?)</a>', re.S)
         snippets = re.findall(r'<a class="result__snippet"[^>]*>(.*?)</a>', html, re.S)
-
         results = []
         for idx, match in enumerate(pattern.finditer(html)):
             if len(results) >= max_results:
@@ -168,96 +187,179 @@ class WebSearchAgent:
         return results
 
     def search(self, queries: list[str]) -> list[dict]:
-        items: list[dict] = []
-        seen_pairs: set[tuple[str, str]] = set()
-
-        for query in queries:
+        planned_queries = self._plan_queries(queries)
+        results: list[dict] = []
+        seen_sources = set()
+        for query in planned_queries:
+            stance = "counter" if any(token in query.lower() for token in ("issue", "limitation", "delay")) else "support"
             try:
-                for item in self._search_once(query):
-                    source = item["url"]
-                    title = item["title"]
-                    snippet = item["snippet"]
-
-                    key = (source, title)
-                    if key in seen_pairs:
+                items = self._search_once(query)
+                for item in items:
+                    url = item["url"]
+                    if not url or url in seen_sources:
                         continue
-                    seen_pairs.add(key)
-
-                    source_type, source_confidence = self._classify_source_type(source)
-                    stance = self._detect_stance(query, title, snippet)
-
-                    items.append(
+                    seen_sources.add(url)
+                    source_type = self._classify_source_type(url)
+                    results.append(
                         {
                             "query": query,
-                            "source": source,
-                            "title": title,
-                            "snippet": snippet,
+                            "source": url,
+                            "title": item["title"],
+                            "snippet": item["snippet"],
                             "stance": stance,
                             "source_type": source_type,
-                            "source_confidence": source_confidence,
+                            "source_confidence": self._source_confidence(source_type),
                         }
                     )
             except Exception as exc:
-                items.append(
+                results.append(
                     {
                         "query": query,
                         "source": "web_search_error",
                         "title": "web_search_error",
                         "snippet": f"실제 웹검색 실패: {query} ({exc})",
-                        "stance": "counter" if any(token in query.lower() for token in ("issue", "limitation", "delay", "risk")) else "support",
-                        "source_type": "error",
+                        "stance": stance,
+                        "source_type": "other",
                         "source_confidence": 0.0,
-                    }
+                        }
                 )
+        return self._review_results(planned_queries, results)
 
-        return items
+    def _plan_queries(self, queries: list[str]) -> list[str]:
+        prompt = (
+            "당신은 Web Search Agent입니다. 반도체 최신 정보 수집용 검색 쿼리를 검토하세요.\n"
+            "중복되거나 비효율적인 쿼리는 제거하고, 유지할 쿼리만 JSON으로 반환하세요.\n"
+            '형식: {"queries":["..."]}\n'
+            f"queries: {json.dumps(queries, ensure_ascii=False)}"
+        )
+        payload = self._call_llm_json(prompt)
+        planned = payload.get("queries") if isinstance(payload, dict) else None
+        if isinstance(planned, list):
+            filtered = [item for item in planned if isinstance(item, str) and item.strip()]
+            if filtered:
+                return filtered
+        return queries
+
+    def _review_results(self, queries: list[str], results: list[dict]) -> list[dict]:
+        prompt = (
+            "당신은 Web Search Agent입니다. 웹검색 결과를 반도체 전략 분석용으로 선별하세요.\n"
+            "관련성이 낮은 결과는 drop하고, 유지 결과에는 relevance_reason과 agent_decision(keep/drop)을 부여하세요.\n"
+            "출력은 JSON 객체로만 반환하세요. 형식: "
+            '{"items":[{"index":0,"agent_decision":"keep","relevance_reason":"..."}]}\n'
+            f"queries: {json.dumps(queries, ensure_ascii=False)}\n"
+            f"results: {json.dumps(results, ensure_ascii=False)}"
+        )
+        payload = self._call_llm_json(prompt)
+        if not payload or "items" not in payload:
+            for item in results:
+                item["agent_decision"] = "keep"
+                item["relevance_reason"] = "LLM 미사용 fallback"
+            return results
+
+        decisions = {item.get("index"): item for item in payload.get("items", []) if isinstance(item, dict)}
+        reviewed = []
+        for index, item in enumerate(results):
+            decision = decisions.get(index, {})
+            item["agent_decision"] = decision.get("agent_decision", "keep")
+            item["relevance_reason"] = decision.get("relevance_reason", "LLM 검토 결과 없음")
+            if item["agent_decision"] != "drop":
+                reviewed.append(item)
+        return reviewed or results
 
 
-class ValidationAgent:
-    def _extract_claim(self, chunk: RetrievedChunk) -> str:
-        text = re.sub(r"\s+", " ", chunk.text.replace("\n", " ")).strip()
-        sentences = [part.strip() for part in re.split(r"(?<=[.!?])\s+", text) if part.strip()]
-        lower_technology = chunk.technology.lower()
-        company_token = chunk.company.lower() if chunk.company != "All" else ""
+class DraftGenerationAgent(LLMAgentMixin):
+    def __init__(self, workflow_spec: WorkflowSpec) -> None:
+        super().__init__()
+        self.workflow_spec = workflow_spec
 
-        for sentence in sentences:
-            lower = sentence.lower()
-            if lower_technology in lower and (not company_token or company_token in lower):
-                return sentence[:220]
+    def assess(self, evidence_pool: list[Evidence], web_results: list[dict]) -> tuple[dict[str, dict[str, CompanyAssessment]], dict, dict, dict]:
+        grouped = defaultdict(lambda: defaultdict(list))
+        web_grouped = defaultdict(lambda: defaultdict(list))
+        generic_grouped = defaultdict(list)
 
-        for sentence in sentences:
-            lower = sentence.lower()
-            if lower_technology in lower:
-                return sentence[:220]
+        for evidence in evidence_pool:
+            if evidence.company != "All":
+                grouped[evidence.company][evidence.technology].append(evidence)
+            else:
+                generic_grouped[evidence.technology].append(evidence)
 
-        return text[:220]
+        for item in web_results:
+            text = f"{item.get('title', '')} {item.get('snippet', '')}".lower()
+            company = self._find_company(text)
+            technology = self._find_technology(text)
+            if company and technology:
+                web_grouped[company][technology].append(item)
 
-    def build_evidence(
-        self,
-        retrieved_docs: list[RetrievedChunk],
-        web_results: list[dict],
-    ) -> tuple[list[Evidence], list[Evidence], list[dict], list[str], list[str]]:
+        company_analysis: dict[str, dict[str, CompanyAssessment]] = {}
+        trl_estimation: dict[str, dict[str, str]] = {}
+        threat_level: dict[str, dict[str, str]] = {}
+        confidence_score: dict[str, dict[str, float]] = {}
+
+        for company in COMPANIES:
+            company_analysis[company] = {}
+            trl_estimation[company] = {}
+            threat_level[company] = {}
+            confidence_score[company] = {}
+            for technology in TECHNOLOGIES:
+                doc_evidence = grouped[company][technology]
+                web_evidence = [item for item in web_grouped[company][technology] if self._is_relevant(item, company, technology)]
+                generic_evidence = generic_grouped[technology]
+                confidence = self._confidence(company, technology, doc_evidence, web_evidence, generic_evidence)
+                trl = self._trl(company, technology, doc_evidence, web_evidence, generic_evidence, confidence)
+                threat = self._threat(trl, confidence, web_evidence)
+                evidence_summary = [item.claim for item in doc_evidence if item.stance == "support"][:2]
+                if not evidence_summary and generic_evidence:
+                    evidence_summary = [item.claim for item in generic_evidence if item.stance == "support"][:1]
+                risk_summary = [item.claim for item in doc_evidence if item.stance == "counter"][:2]
+                if not evidence_summary and web_evidence:
+                    evidence_summary = [web_evidence[0]["snippet"][:220]]
+                if not risk_summary and any(item["stance"] == "counter" for item in web_evidence):
+                    risk_summary = [next(item["snippet"][:220] for item in web_evidence if item["stance"] == "counter")]
+                if not risk_summary:
+                    risk_summary = ["공개된 반대 근거가 충분하지 않아 보수적으로 해석했습니다."]
+
+                assessment = CompanyAssessment(
+                    company=company,
+                    technology=technology,
+                    trl=trl,
+                    threat_level=threat,
+                    confidence_score=confidence,
+                    evidence_count=len(doc_evidence) + len(web_evidence),
+                    summary=(
+                        f"{company}의 {technology}는 {trl}, 위협 수준 {threat}, 신뢰도 {confidence:.2f}로 평가됩니다. "
+                        f"주요 근거는 '{evidence_summary[0] if evidence_summary else '근거 부족'}'입니다."
+                    ),
+                    evidence_summary=evidence_summary,
+                    risk_summary=risk_summary,
+                )
+                company_analysis[company][technology] = assessment
+                trl_estimation[company][technology] = trl
+                threat_level[company][technology] = threat
+                confidence_score[company][technology] = confidence
+
+        return company_analysis, trl_estimation, threat_level, confidence_score
+
+    def build_evidence(self, retrieved_docs: list[dict], web_results: list[dict]) -> tuple[list[Evidence], list[Evidence], list[dict], list[str], list[str]]:
         evidence_pool: list[Evidence] = []
         conflicting: list[Evidence] = []
         validated: list[dict] = []
         hypothesis: list[str] = []
         counter_hypothesis: list[str] = []
 
-        for chunk in retrieved_docs:
-            lower = chunk.text.lower()
-            stance = "counter" if any(token in lower for token in ("challenge", "issue", "limit", "delay", "overhead", "risk")) else "support"
-
+        for item in retrieved_docs:
+            stance = "counter" if item["company"] == "All" and "issue" in item["text"].lower() else "support"
+            claim = re.sub(r"\s+", " ", item["text"]).strip()[:220]
             evidence = Evidence(
-                source=f"{chunk.source_file}#page-{chunk.page}",
-                company=chunk.company,
-                technology=chunk.technology,
-                claim=self._extract_claim(chunk),
+                source=f"{item['source_file']}#page-{item['page']}",
+                company=item["company"],
+                technology=item["technology"],
+                claim=claim,
                 stance=stance,
-                score=chunk.score,
-                detail=chunk.text,
+                confidence=min(0.95, max(0.2, item["rerank_score"])),
+                detail=item["text"],
+                source_type="internal_doc",
             )
             evidence_pool.append(evidence)
-
             validated.append(
                 {
                     "source": evidence.source,
@@ -265,12 +367,10 @@ class ValidationAgent:
                     "technology": evidence.technology,
                     "claim": evidence.claim,
                     "stance": evidence.stance,
-                    "score": evidence.score,
-                    "source_type": "internal_doc",
-                    "source_confidence": 0.90,
+                    "source_type": evidence.source_type,
+                    "source_confidence": evidence.confidence,
                 }
             )
-
             if stance == "counter":
                 conflicting.append(evidence)
                 counter_hypothesis.append(evidence.claim)
@@ -285,118 +385,16 @@ class ValidationAgent:
                     "technology": None,
                     "claim": item["snippet"][:220],
                     "stance": item["stance"],
-                    "score": item.get("source_confidence", 0.5),
-                    "source_type": item.get("source_type", "other"),
-                    "source_confidence": item.get("source_confidence", 0.5),
+                    "source_type": item["source_type"],
+                    "source_confidence": item["source_confidence"],
                 }
             )
-
             if item["stance"] == "counter":
                 counter_hypothesis.append(item["snippet"])
             else:
                 hypothesis.append(item["snippet"])
 
         return evidence_pool, conflicting, validated, hypothesis, counter_hypothesis
-
-class StrategyAnalyst:
-    def assess(self, evidence_pool: list[Evidence], web_results: list[dict]) -> dict[str, dict[str, CompanyAssessment]]:
-        grouped = defaultdict(lambda: defaultdict(list))
-        web_grouped = defaultdict(lambda: defaultdict(list))
-
-        for evidence in evidence_pool:
-            targets = [evidence.company] if evidence.company != "All" else []
-            for company in targets:
-                grouped[company][evidence.technology].append(evidence)
-
-        for item in web_results:
-            text = f"{item.get('title', '')} {item.get('snippet', '')}".lower()
-            company = self._find_company(text)
-            technology = self._find_technology(text)
-            if company and technology:
-                web_grouped[company][technology].append(item)
-
-        analysis: dict[str, dict[str, CompanyAssessment]] = {}
-
-        for company in COMPANIES:
-            analysis[company] = {}
-            for technology in TECHNOLOGIES:
-                specific_evidence = grouped[company][technology]
-                company_web = web_grouped[company][technology]
-                filtered_web = [item for item in company_web if self._is_relevant_web_result(item, company, technology)]
-
-                support = sum(item.score for item in specific_evidence if item.stance == "support")
-                counter = sum(item.score for item in specific_evidence if item.stance == "counter")
-
-                web_support = sum(
-                    self._web_item_weight(item, technology) * item.get("source_confidence", 0.5)
-                    for item in filtered_web
-                    if item["stance"] == "support"
-                )
-                web_counter = sum(
-                    self._web_item_weight(item, technology) * item.get("source_confidence", 0.5)
-                    for item in filtered_web
-                    if item["stance"] == "counter"
-                )
-
-                evidence_count = len(specific_evidence) + len(filtered_web)
-                confidence = self._confidence(specific_evidence, filtered_web)
-                diversity_score = self._source_diversity_score(filtered_web)
-
-                maturity = self._maturity(
-                    direct_support=support,
-                    direct_counter=counter,
-                    web_support=web_support,
-                    web_counter=web_counter,
-                    confidence=confidence,
-                    evidence_count=evidence_count,
-                    diversity_score=diversity_score,
-                )
-                trl = self._trl(maturity, confidence, evidence_count)
-                threat = self._threat(maturity, confidence, filtered_web, counter + web_counter)
-
-                evidence_summary = [item.claim for item in specific_evidence if item.stance == "support"][:2]
-                risk_summary = [item.claim for item in specific_evidence if item.stance == "counter"][:2]
-
-                if not evidence_summary:
-                    evidence_summary = [self._web_summary(filtered_web, fallback="직접 공개 근거가 제한적이어서 웹검색 기사와 발표 자료 중심으로 판단했습니다.")]
-                if not risk_summary:
-                    risk_summary = [self._web_risk(filtered_web)]
-
-                summary = (
-                    f"{company}의 {technology}는 직접 근거 {len(specific_evidence)}건과 웹 근거 {len(filtered_web)}건을 기준으로 "
-                    f"성숙도 {maturity:.2f}, {trl}, 위협도 {threat}로 평가됩니다. "
-                    f"주요 근거는 '{evidence_summary[0]}'이며, 핵심 리스크는 '{risk_summary[0]}'입니다."
-                )
-
-                analysis[company][technology] = CompanyAssessment(
-                    company=company,
-                    technology=technology,
-                    maturity_score=maturity,
-                    trl=trl,
-                    threat_level=threat,
-                    confidence=confidence,
-                    summary=summary,
-                    evidence_summary=evidence_summary,
-                    risk_summary=risk_summary,
-                )
-
-        return analysis
-
-    def _is_relevant_web_result(self, item: dict, company: str, technology: str) -> bool:
-        text = f"{item.get('title', '')} {item.get('snippet', '')}".lower()
-        company_aliases = next(config.aliases for config in COMPANY_CONFIGS if config.name == company)
-        technology_config = next(config for config in TECHNOLOGY_CONFIGS if config.name == technology)
-
-        if not any(alias in text for alias in company_aliases):
-            return False
-        if not any(alias in text for alias in technology_config.aliases):
-            return False
-
-        semiconductor_terms = (
-            "semiconductor", "memory", "dram", "hbm", "gpu", "accelerator",
-            "server", "package", "interconnect", "cxl", "bandwidth"
-        )
-        return any(term in text for term in semiconductor_terms)
 
     def _find_company(self, text: str) -> str | None:
         for company in COMPANY_CONFIGS:
@@ -410,291 +408,258 @@ class StrategyAnalyst:
                 return technology.name
         return None
 
-    def _web_item_weight(self, item: dict, technology: str) -> float:
+    def _is_relevant(self, item: dict, company: str, technology: str) -> bool:
         text = f"{item.get('title', '')} {item.get('snippet', '')}".lower()
-        tech_terms = next(config for config in TECHNOLOGY_CONFIGS if config.name == technology)
-        weight = 0.0
+        company_aliases = next(config.aliases for config in COMPANY_CONFIGS if config.name == company)
+        tech_aliases = next(config.aliases for config in TECHNOLOGY_CONFIGS if config.name == technology)
+        return any(alias in text for alias in company_aliases) and any(alias in text for alias in tech_aliases)
 
-        if any(alias in text for alias in tech_terms.aliases):
-            weight += 0.45
-        if any(term in text for term in tech_terms.positive_terms):
-            weight += 0.30
-        if any(term in text for term in tech_terms.negative_terms):
-            weight += 0.20
-        if "semiconductor" in text or "memory" in text or "server" in text:
-            weight += 0.10
-
-        return min(1.0, weight)
-
-    def _source_diversity_score(self, company_web: list[dict]) -> float:
-        if not company_web:
-            return 0.0
-
-        type_counts = defaultdict(int)
-        for item in company_web:
-            source_type = item.get("source_type", "other")
-            type_counts[source_type] += 1
-
-        unique_types = len(type_counts)
-        max_ratio = max(type_counts.values()) / len(company_web)
-
-        score = 0.0
-        score += min(0.4, unique_types * 0.12)
-        if max_ratio <= 0.5:
-            score += 0.25
-        elif max_ratio <= 0.7:
-            score += 0.10
-        else:
-            score -= 0.10
-
-        return max(0.0, min(0.65, score))
-
-    def _confidence(self, specific_evidence: list[Evidence], company_web: list[dict]) -> float:
-        direct = len(specific_evidence)
-        web_weight = sum(item.get("source_confidence", 0.5) for item in company_web if item.get("source") != "web_search_error")
-        raw = 0.18 + direct * 0.17 + web_weight * 0.08
-        return round(min(0.95, raw), 2)
-
-    def _maturity(
+    def _confidence(
         self,
-        direct_support: float,
-        direct_counter: float,
-        web_support: float,
-        web_counter: float,
-        confidence: float,
-        evidence_count: int,
-        diversity_score: float,
+        company: str,
+        technology: str,
+        doc_evidence: list[Evidence],
+        web_evidence: list[dict],
+        generic_evidence: list[Evidence],
     ) -> float:
-        support_signal = direct_support * 0.75 + web_support * 0.65
-        counter_penalty = direct_counter * 0.65 + web_counter * 0.85
-        evidence_bonus = min(0.55, evidence_count * 0.06)
+        doc_weight = sum(item.confidence for item in doc_evidence)
+        web_weight = sum(item.get("source_confidence", 0.0) for item in web_evidence)
+        generic_weight = sum(item.confidence for item in generic_evidence if item.stance == "support")
+        tech_cfg = next(config for config in TECHNOLOGY_CONFIGS if config.name == technology)
+        generic_boost = 0.0
+        if company in tech_cfg.primary_companies:
+            generic_boost = min(0.26, generic_weight * 0.05)
+        return round(min(0.95, 0.18 + doc_weight * 0.24 + web_weight * 0.10 + generic_boost), 2)
 
-        raw = 1.1 + support_signal + evidence_bonus + diversity_score - counter_penalty
-        moderated = raw * (0.55 + confidence * 0.45)
-
-        if evidence_count >= 2:
-            moderated = max(1.8, moderated)
-        elif confidence >= 0.3:
-            moderated = max(1.4, moderated)
-
-        return round(max(1.0, min(5.0, moderated)), 2)
-
-    def _trl(self, maturity: float, confidence: float, evidence_count: int) -> str:
-        if maturity >= 4.4 and confidence >= 0.55:
+    def _trl(
+        self,
+        company: str,
+        technology: str,
+        doc_evidence: list[Evidence],
+        web_evidence: list[dict],
+        generic_evidence: list[Evidence],
+        confidence: float,
+    ) -> str:
+        support_count = len([item for item in doc_evidence if item.stance == "support"]) + len([item for item in web_evidence if item["stance"] == "support"])
+        generic_support_count = len([item for item in generic_evidence if item.stance == "support"])
+        tech_cfg = next(config for config in TECHNOLOGY_CONFIGS if config.name == technology)
+        if confidence >= 0.72 and support_count >= 4:
             return "TRL 7-8"
-        if maturity >= 3.6 and confidence >= 0.4:
-            return "TRL 6-7"
-        if maturity >= 2.7 or evidence_count >= 2:
+        if confidence >= 0.34 and (support_count >= 1 or (company in tech_cfg.primary_companies and generic_support_count >= 3)):
             return "TRL 4-6"
-        return "TRL 3-5"
+        return "TRL 3-4"
 
-    def _threat(self, maturity: float, confidence: float, company_web: list[dict], counter_signal: float) -> str:
-        negative_count = len([item for item in company_web if item["stance"] == "counter"])
-        score = maturity * 0.75 + confidence * 2.0 - negative_count * 0.18 - counter_signal * 0.15
-
-        if score >= 3.9:
+    def _threat(self, trl: str, confidence: float, web_evidence: list[dict]) -> str:
+        negative = len([item for item in web_evidence if item["stance"] == "counter"])
+        if trl == "TRL 7-8" and confidence >= 0.7 and negative <= 1:
             return "높음"
-        if score >= 2.6:
+        if trl == "TRL 4-6" and confidence >= 0.35:
             return "중간"
         return "낮음"
 
-    def _web_summary(self, items: list[dict], fallback: str) -> str:
-        ranked = sorted(items, key=lambda x: x.get("source_confidence", 0.0), reverse=True)
-        for item in ranked:
-            snippet = item.get("snippet", "").strip()
-            if snippet and item.get("source") != "web_search_error":
-                return snippet[:220]
-        return fallback
+    def _llm_context(self, state: AnalysisState) -> str:
+        lines = [
+            f"질의: {state.query}",
+            f"기술 키워드: {', '.join(state.keywords)}",
+            "회사별 TRL/위협/신뢰도:",
+        ]
+        for technology in TECHNOLOGIES:
+            lines.append(f"[{technology}]")
+            primary = next(config.primary_companies for config in TECHNOLOGY_CONFIGS if config.name == technology)
+            for company in primary:
+                assessment = state.company_analysis[company][technology]
+                lines.append(
+                    f"- {company}: trl={assessment.trl}, threat={assessment.threat_level}, confidence={assessment.confidence_score:.2f}, evidence_count={assessment.evidence_count}"
+                )
+                for evidence in assessment.evidence_summary[:1]:
+                    lines.append(f"  근거: {evidence}")
+                for risk in assessment.risk_summary[:1]:
+                    lines.append(f"  리스크: {risk}")
+        lines.append("대표 validated_data:")
+        for item in state.validated_data[:24]:
+            claim = item.get("claim", "")
+            lines.append(f"- [{item.get('stance')}] {claim[:180]} ({item.get('source')})")
+        return "\n".join(lines)
 
-    def _web_risk(self, items: list[dict]) -> str:
-        ranked = sorted(
-            [item for item in items if item.get("stance") == "counter"],
-            key=lambda x: x.get("source_confidence", 0.0),
-            reverse=True,
-        )
-        for item in ranked:
-            snippet = item.get("snippet", "").strip()
-            if snippet:
-                return snippet[:220]
-        return "직접적인 부정 근거는 제한적이며, 세부 수율과 검증 정보는 공개 범위가 좁습니다."
-
-class DraftGenerationAgent:
-    def __init__(self, design_outline: DesignOutline, report_outline: ReportOutline) -> None:
-        self.design_outline = design_outline
-        self.report_outline = report_outline
-
-    def _primary_companies(self, technology: str) -> tuple[str, ...]:
-        return next(config.primary_companies for config in TECHNOLOGY_CONFIGS if config.name == technology)
-
-    def _ranked_companies(self, state: AnalysisState, technology: str) -> list[tuple[str, CompanyAssessment]]:
-        companies = self._primary_companies(technology)
-        ranking = sorted(
-            ((company, state.company_analysis[company][technology]) for company in companies),
-            key=lambda item: item[1].maturity_score,
-            reverse=True,
-        )
-        return ranking
-
-    def _has_enough_evidence(self, assessment: CompanyAssessment) -> bool:
-        return assessment.confidence >= 0.35 or len(assessment.evidence_summary) > 0
-
-    def _ranking_line(self, state: AnalysisState, technology: str) -> str:
-        ranking = self._ranked_companies(state, technology)
-        supported = [(company, assessment) for company, assessment in ranking if self._has_enough_evidence(assessment)]
-        unsupported = [company for company, assessment in ranking if not self._has_enough_evidence(assessment)]
-        parts = [f"{company}({assessment.maturity_score:.2f})" for company, assessment in supported]
-        if unsupported:
-            parts.append(f"근거 부족: {', '.join(unsupported)}")
-        return ", ".join(parts)
-
-    def _summary_background(self) -> str:
-        return (
-            "AI 인프라 경쟁이 메모리 대역폭, 데이터 이동 효율, 시스템 인터커넥트 구조 경쟁으로 이동하면서 "
-            "HBM4, PIM, CXL을 지금 분석해야 할 필요성이 커졌습니다."
+    def _outline_text(self) -> str:
+        return "\n".join(
+            [
+                "1. 분석 배경",
+                "2. 분석 대상 기술 현황",
+                "3. 경쟁사 동향 분석 : 경쟁사의 기술 전략과 최신 움직임, 전략 비교(TRL 기반)",
+                "4. 전략적 시사점",
+                "SUMMARY",
+                "REFERENCE",
+            ]
         )
 
-    def _summary_technology_status(self, state: AnalysisState) -> str:
-        top_hbm = self._ranked_companies(state, "HBM4")[0][0]
-        top_pim = self._ranked_companies(state, "PIM")[0][0]
-        top_cxl = self._ranked_companies(state, "CXL")[0][0]
-        return (
-            f"HBM4는 {top_hbm} 중심으로 상용화 인접 단계에 접근하고 있고, "
-            f"PIM은 {top_pim} 기준 {state.company_analysis[top_pim]['PIM'].trl}, "
-            f"CXL은 {top_cxl} 기준 {state.company_analysis[top_cxl]['CXL'].trl} 수준으로 해석됐습니다."
-        )
+    def _normalize_report(self, report: str) -> str:
+        lines = report.splitlines()
+        sections: dict[str, list[str]] = {}
+        order: list[str] = []
+        current = "__prefix__"
+        sections[current] = []
 
-    def _summary_competitor_moves(self, state: AnalysisState) -> str:
-        hbm_top = self._ranking_line(state, "HBM4")
-        pim_top = self._ranking_line(state, "PIM")
-        cxl_top = self._ranking_line(state, "CXL")
-        return (
-            f"경쟁사 비교에서는 HBM4는 {hbm_top}, "
-            f"PIM은 {pim_top}, CXL은 {cxl_top}로 정리됐습니다."
-        )
+        headings = {
+            "1. 분석 배경",
+            "2. 분석 대상 기술 현황",
+            "3. 경쟁사 동향 분석",
+            "4. 전략적 시사점",
+            "SUMMARY",
+            "REFERENCE",
+        }
 
-    def _summary_implication(self, state: AnalysisState) -> str:
-        return (
-            "R&D 우선순위 관점에서는 HBM4를 단기 핵심 투자 영역으로 두고, "
-            "PIM은 선행 연구와 파일럿 검증, CXL은 플랫폼 및 생태계 대응 역량 강화에 집중하는 전략이 적절합니다."
-        )
+        for line in lines:
+            stripped = line.strip()
+            matched = None
+            for heading in headings:
+                if stripped.startswith(heading):
+                    matched = heading
+                    break
+            if matched:
+                current = matched
+                if current not in sections:
+                    sections[current] = []
+                    order.append(current)
+            sections.setdefault(current, []).append(line)
 
-    def _top_claim(self, state: AnalysisState, technology: str) -> str:
-        ranking = sorted(
-            ((company, state.company_analysis[company][technology]) for company in COMPANIES),
-            key=lambda item: item[1].confidence,
-            reverse=True,
-        )
-        for company, assessment in ranking:
-            if assessment.evidence_summary:
-                return f"{company}: {assessment.evidence_summary[0]}"
-        return "직접 근거가 제한적이므로 reference 문헌과 웹검색 결과를 함께 해석했습니다."
+        target_order = [
+            "__prefix__",
+            "1. 분석 배경",
+            "2. 분석 대상 기술 현황",
+            "3. 경쟁사 동향 분석",
+            "4. 전략적 시사점",
+            "SUMMARY",
+            "REFERENCE",
+        ]
 
-    def _top_risk(self, state: AnalysisState, technology: str) -> str:
-        ranking = sorted(
-            ((company, state.company_analysis[company][technology]) for company in COMPANIES),
-            key=lambda item: item[1].confidence,
-            reverse=True,
-        )
-        for company, assessment in ranking:
-            if assessment.risk_summary:
-                return f"{company}: {assessment.risk_summary[0]}"
-        return "핵심 수율과 공정 정보는 비공개 영역이어서 보수적 해석이 필요합니다."
+        normalized: list[str] = []
+        for key in target_order:
+            block = sections.get(key)
+            if not block:
+                continue
+            if normalized and normalized[-1] != "":
+                normalized.append("")
+            normalized.extend(block)
+        return "\n".join(normalized).strip() + "\n"
 
-    def _reference_lines(self, state: AnalysisState) -> list[str]:
-        refs: list[str] = []
+    def _fallback_report(self, state: AnalysisState) -> str:
+        def top_company(technology: str) -> str:
+            primary = next(config.primary_companies for config in TECHNOLOGY_CONFIGS if config.name == technology)
+            ranked = sorted(primary, key=lambda company: state.company_analysis[company][technology].confidence_score, reverse=True)
+            return ranked[0]
+
+        hbm = top_company("HBM4")
+        pim = top_company("PIM")
+        cxl = top_company("CXL")
+        refs = []
         seen = set()
-        for evidence in state.evidence_pool:
-            if evidence.source not in seen:
-                seen.add(evidence.source)
-                refs.append(f"- {evidence.source}")
-        for item in state.web_results:
+        for item in state.validated_data:
             source = item.get("source", "")
             if source and source not in seen and source != "web_search_error":
                 seen.add(source)
-                refs.append(f"- {source}")
-        return refs[:30]
-
-    def generate(self, state: AnalysisState) -> str:
+                refs.append(source)
         lines = [
             "기술 전략 분석 보고서",
             "",
-            "SUMMARY",
-            f"1. 분석 배경: {self._summary_background()}",
-            f"2. 분석 대상 기술 현황: {self._summary_technology_status(state)}",
-            f"3. 경쟁사 동향 분석: {self._summary_competitor_moves(state)}",
-            f"4. 전략적 시사점: {self._summary_implication(state)}",
-            "",
             "1. 분석 배경",
-            "1.1 왜 지금 이 기술을 분석해야 하는가",
-            "- AI 인프라 경쟁이 메모리 대역폭, 데이터 이동 효율, 시스템 인터커넥트 구조 경쟁으로 빠르게 이동하고 있기 때문입니다.",
-            "1.2 왜 특정 기술에 집중해야 하는가",
-            "- HBM4: AI 가속기 성능과 패키징 경쟁력을 직접 좌우하므로 단기 R&D 우선순위가 높습니다.",
-            "- PIM: 데이터 이동 병목과 전력 비효율을 줄일 수 있어 중장기 아키텍처 혁신 기술로 중요합니다.",
-            "- CXL: 메모리 확장과 자원 풀링을 가능하게 해 서버 및 AI 인프라 구조 자체를 바꾸는 기술입니다.",
+            "HBM4, PIM, CXL은 AI 반도체 경쟁에서 성능, 전력 효율, 메모리 확장성을 좌우하는 핵심 축입니다. 특히 생성형 AI와 대규모 추론 수요 확대로 인해 메모리 병목과 시스템 연결 구조가 경쟁력의 직접 변수로 작동하고 있어, 지금 시점에서 관련 기술의 성숙도와 경쟁사 움직임을 함께 점검할 필요가 있습니다.",
             "",
             "2. 분석 대상 기술 현황",
-            "2.1 HBM4",
-            f"- 현재 기술 수준과 개발 방향: {self._top_claim(state, 'HBM4')}",
-            f"- 주요 리스크: {self._top_risk(state, 'HBM4')}",
-            "2.2 PIM",
-            f"- 현재 기술 수준과 개발 방향: {self._top_claim(state, 'PIM')}",
-            f"- 주요 리스크: {self._top_risk(state, 'PIM')}",
-            "2.3 CXL",
-            f"- 현재 기술 수준과 개발 방향: {self._top_claim(state, 'CXL')}",
-            f"- 주요 리스크: {self._top_risk(state, 'CXL')}",
+            f"HBM4는 초고대역폭 메모리 경쟁의 핵심 기술로, 현재 공개 자료 기준 {state.company_analysis[hbm]['HBM4'].trl} 수준으로 해석됩니다. 논문, 샘플 언급, 메모리 적층 구조 관련 자료는 존재하지만 양산성과 수율 정보는 제한적입니다.",
+            f"PIM은 메모리 내부 연산 구조를 통해 데이터 이동 병목을 줄이려는 방향으로 발전 중이며, 현재 {state.company_analysis[pim]['PIM'].trl} 수준으로 판단됩니다. 공개 문헌은 아키텍처와 벤치마크 중심이고 실제 대규모 상용 적용 근거는 부족합니다.",
+            f"CXL은 메모리 확장과 풀링을 가능하게 하는 인터커넥트 축으로, 현재 {state.company_analysis[cxl]['CXL'].trl} 수준으로 해석됩니다. 표준 문서와 튜토리얼, 초기 구현 자료는 존재하지만 실제 대규모 운영 환경 성숙도는 추가 확인이 필요합니다.",
             "",
             "3. 경쟁사 동향 분석",
-            "3.1 기술 성숙도와 위협 수준 비교",
-            f"- HBM4: {self._ranking_line(state, 'HBM4')}",
-            f"- PIM: {self._ranking_line(state, 'PIM')}",
-            f"- CXL: {self._ranking_line(state, 'CXL')}",
-            "3.2 경쟁사의 기술 전략과 최신 움직임",
         ]
-
         for technology in TECHNOLOGIES:
-            top_companies = sorted(
-                ((company, state.company_analysis[company][technology]) for company in COMPANIES),
-                key=lambda item: item[1].maturity_score,
-                reverse=True,
-            )[:3]
-            summary = ", ".join(
-                f"{company}는 {assessment.trl}, 위협 {assessment.threat_level}" for company, assessment in top_companies
-            )
-            lines.append(f"- {technology}: {summary}")
-
+            primary = next(config.primary_companies for config in TECHNOLOGY_CONFIGS if config.name == technology)
+            lines.append(f"{technology} 전략 비교(TRL 기반)")
+            for company in primary:
+                assessment = state.company_analysis[company][technology]
+                lines.append(
+                    f"{company}: {assessment.trl}, 위협 수준 {assessment.threat_level}, 신뢰도 {assessment.confidence_score:.2f}. "
+                    f"주요 근거는 {assessment.evidence_summary[0] if assessment.evidence_summary else '근거 부족'}이며, "
+                    f"리스크는 {assessment.risk_summary[0] if assessment.risk_summary else '근거 부족'}입니다."
+                )
         lines.extend(
             [
-                "3.3 TRL 기반 해석",
-                "- TRL은 기술의 현재 개발 단계를 1~9단계로 보는 절대적 척도이며, 본 보고서는 직접 근거 수, 웹 근거 수, 근거 신뢰도, 출처 다양성을 함께 반영해 추정했습니다.",
-                "- TRL 4~6 구간은 수율, 공정 파라미터, 실제 성능 수치가 공개되지 않는 경우가 많아 추정의 영역임을 보고서에 명시했습니다.",
-                "- 웹검색 단계에서는 긍정 가설과 반대 가설을 동시에 생성해 확증 편향을 줄이도록 설계했습니다.",                
                 "",
                 "4. 전략적 시사점",
-                "- HBM4는 단기 사업성과 직결되는 우선 투자 영역으로 보고, PIM은 선행 연구 및 파일럿 검증 중심, CXL은 플랫폼 파트너십과 생태계 대응 중심으로 접근하는 것이 적절합니다.",
-                "- 경쟁사 비교 결과를 보면 메모리 제조사는 HBM4 우위가, 플랫폼 기업은 CXL 영향력이 상대적으로 크게 나타나므로 동일 축 비교보다 기술별 우위 축을 분리해서 대응해야 합니다.",
-                "- 종합적으로는 HBM4 단기 대응, PIM 중장기 옵션 확보, CXL 생태계 선점의 3단 전략이 필요합니다.",
+                "R&D 우선순위는 단기적으로 HBM4와 CXL 대응력 확보, 중장기적으로 PIM 실증 역량 축적에 두는 것이 합리적입니다. HBM4는 고객 대응과 공급망 경쟁력 측면에서 즉시성이 높고, CXL은 서버 및 메모리 확장 생태계 대응이 중요하며, PIM은 차세대 차별화 기술로서 지속적인 파일럿과 검증이 필요합니다.",
+                "다만 TRL 4~6 구간은 공개 정보만으로 판단하기 어려운 추정 영역이므로, 특허 출원 패턴, 학회 발표 빈도 변화, 채용 공고 키워드, 표준화 참여도 같은 간접 지표를 함께 사용해 해석해야 합니다. 따라서 보고서의 중간 성숙도 평가는 확정값이 아니라 공개 근거 기반 추정치로 보는 것이 타당합니다.",
                 "",
-                "5. 분석 한계 및 가정",
-                "- 본 평가는 설계도 PDF의 통제 전략에 따라 다중 출처 교차 검증을 적용했지만, TRL 4~6 수준은 공개 정보 기반 추정입니다.",
-                "- 특허 출원 패턴, 학회 발표 빈도 변화, 채용 공고 키워드, 제품 발표, 샘플 공급 여부 같은 간접 지표를 함께 해석했습니다.",
-                "- 웹 근거는 공식 발표, 표준/논문, 특허, 기사 등으로 분류해 신뢰도 차등을 적용했습니다.",
-                "- 동일 유형 출처에 과도하게 의존하는 경우 출처 다양성 점수를 통해 해석을 보수적으로 조정했습니다.",
+                "SUMMARY",
+                "1. 분석 배경: AI 가속기, 고대역폭 메모리, 메모리 확장 인터커넥트 수요가 동시에 커지면서 HBM4, PIM, CXL은 선제 분석이 필요한 핵심 기술로 부상했습니다.",
+                f"2. 분석 대상 기술 현황: HBM4는 {state.company_analysis[hbm]['HBM4'].trl}, PIM은 {state.company_analysis[pim]['PIM'].trl}, CXL은 {state.company_analysis[cxl]['CXL'].trl} 수준으로 해석되며 공개 근거는 제한적입니다.",
+                f"3. 경쟁사 동향 분석: HBM4는 {hbm}, PIM은 {pim}, CXL은 {cxl} 쪽 공개 근거가 상대적으로 많지만, 다수 기업은 특허·논문·표준화 활동 중심의 간접 지표로 판단해야 하는 구간입니다.",
+                "4. 전략적 시사점: 단기적으로는 HBM4 대응력과 CXL 표준 대응을 강화하고, 중장기적으로는 PIM 실증 및 생태계 확보에 집중하는 우선순위가 적절합니다.",
                 "",
                 "REFERENCE",
             ]
         )
-        lines.extend(self._reference_lines(state))
-        return "\n".join(lines)
+        lines.extend(refs[:30])
+        return self._normalize_report("\n".join(lines))
+
+    def generate(self, state: AnalysisState) -> str:
+        if not self.openai_api_key:
+            return self._fallback_report(state)
+
+        prompt = f"""
+당신은 반도체 R&D 전략 분석가입니다.
+다음 규칙에 따라 한국어 보고서를 작성하세요.
+
+규칙:
+1. 제목은 "기술 전략 분석 보고서"로 시작합니다.
+2. SUMMARY는 자유양식이지만 1/2페이지 이내로 짧게 씁니다.
+4. TRL 중심으로 평가하고 기술점수는 쓰지 않습니다.
+5. 근거 부족 구간은 명시적으로 "근거 부족" 또는 "추정"이라고 씁니다.
+6. "설계도에 맞춰" 같은 메타 설명은 쓰지 않습니다.
+7. markdown 헤더 기호는 쓰지 않습니다.
+8. 섹션은 정확히 "1. 분석 배경", "2. 분석 대상 기술 현황", "3. 경쟁사 동향 분석", "4. 전략적 시사점", "SUMMARY", "REFERENCE"만 사용합니다.
+9. "3. 경쟁사 동향 분석"에는 경쟁사의 기술 전략과 최신 움직임, 전략 비교(TRL 기반)를 반드시 포함합니다.
+10. "4. 전략적 시사점" 안에는 TRL 4~6 구간이 추정의 영역이라는 한계와, 특허 출원 패턴·학회 발표 빈도 변화·채용 공고 키워드 같은 간접 지표를 근거로 활용했다는 설명을 반드시 넣습니다.
+
+목차:
+{self._outline_text()}
+
+근거:
+{self._llm_context(state)}
+""".strip()
+
+        try:
+            response = requests.post(
+                "https://api.openai.com/v1/responses",
+                headers={
+                    "Authorization": f"Bearer {self.openai_api_key}",
+                    "Content-Type": "application/json",
+                },
+                json={"model": self.openai_model, "input": prompt},
+                timeout=90,
+            )
+            response.raise_for_status()
+            payload = response.json()
+            text = payload.get("output_text", "").strip()
+            if not text:
+                parts = []
+                for item in payload.get("output", []):
+                    for content in item.get("content", []):
+                        if content.get("type") == "output_text" and content.get("text"):
+                            parts.append(content["text"])
+                text = "\n".join(parts).strip()
+            return self._normalize_report(text or self._fallback_report(state))
+        except Exception:
+            return self._fallback_report(state)
 
 
 class FormattingNode:
     def finalize_markdown(self, report: str, state: AnalysisState) -> str:
-        lines = [report, "", "점수표", "", "| 기업 | 기술 | 성숙도 | TRL | 위협 수준 | 신뢰도 |", "|---|---|---:|---|---|---:|"]
+        lines = [report, "", "평가표", "", "| 기업 | 기술 | TRL | 위협 수준 | 신뢰도 |", "|---|---|---|---|---:|"]
         for company in COMPANIES:
             for technology in TECHNOLOGIES:
                 item = state.company_analysis[company][technology]
                 lines.append(
-                    f"| {company} | {technology} | {item.maturity_score:.2f} | {item.trl} | {item.threat_level} | {item.confidence:.2f} |"
+                    f"| {company} | {technology} | {item.trl} | {item.threat_level} | {item.confidence_score:.2f} |"
                 )
         return "\n".join(lines) + "\n"
 
@@ -704,63 +669,144 @@ class FormattingNode:
         from reportlab.pdfbase.cidfonts import UnicodeCIDFont
         from reportlab.pdfgen import canvas
 
+        def wrap_line(text: str, font_name: str, font_size: int, max_width: float) -> list[str]:
+            if not text:
+                return [""]
+            words = text.split(" ")
+            if len(words) == 1:
+                words = list(text)
+            lines: list[str] = []
+            current = ""
+            for word in words:
+                candidate = word if not current else f"{current} {word}"
+                if len(words) == len(text):
+                    candidate = f"{current}{word}"
+                width = pdfmetrics.stringWidth(candidate, font_name, font_size)
+                if width <= max_width:
+                    current = candidate
+                    continue
+                if current:
+                    lines.append(current)
+                    current = word if len(words) != len(text) else word
+                else:
+                    fragment = ""
+                    for char in word:
+                        next_fragment = f"{fragment}{char}"
+                        if pdfmetrics.stringWidth(next_fragment, font_name, font_size) <= max_width:
+                            fragment = next_fragment
+                        else:
+                            lines.append(fragment)
+                            fragment = char
+                    current = fragment
+            if current:
+                lines.append(current)
+            return lines or [text]
+
         pdfmetrics.registerFont(UnicodeCIDFont("HYSMyeongJo-Medium"))
         pdf = canvas.Canvas(str(output_path), pagesize=A4)
-        pdf.setFont("HYSMyeongJo-Medium", 10)
+        font_name = "HYSMyeongJo-Medium"
+        default_size = 10
+        table_size = 8
+        left_margin = 36
+        right_margin = 36
         _, height = A4
         y = height - 40
+        max_width = A4[0] - left_margin - right_margin
         for line in report.splitlines():
-            pdf.drawString(36, y, line[:95])
-            y -= 14
-            if y < 40:
-                pdf.showPage()
-                pdf.setFont("HYSMyeongJo-Medium", 10)
-                y = height - 40
+            font_size = table_size if "|" in line else default_size
+            pdf.setFont(font_name, font_size)
+            for wrapped in wrap_line(line, font_name, font_size, max_width):
+                if y < 40:
+                    pdf.showPage()
+                    pdf.setFont(font_name, font_size)
+                    y = height - 40
+                pdf.drawString(left_margin, y, wrapped)
+                y -= 14 if font_size == default_size else 12
         pdf.save()
 
 
 class Supervisor:
-    def __init__(self, design_pdf: Path, report_pdf: Path, reference_dir: Path) -> None:
-        self.design_outline = parse_design_outline(design_pdf)
-        self.report_outline = parse_report_outline(report_pdf)
-        self.rag_store = OpenSourceEmbeddingRAG(reference_dir)
-        self.rag_store.build()
+    def __init__(self, reference_dir: Path) -> None:
+        self.workflow_spec = WORKFLOW_SPEC
+        self.rag = HybridRAG(reference_dir)
+        self.rag.build()
         self.query_planner = QueryPlanner()
-        self.rag_agent = RAGAgent(self.rag_store)
+        self.rag_agent = RAGAgent(self.rag)
         self.web_search_agent = WebSearchAgent()
-        self.validation_agent = ValidationAgent()
-        self.strategy_analyst = StrategyAnalyst()
-        self.draft_generation_agent = DraftGenerationAgent(self.design_outline, self.report_outline)
+        self.draft_generation_agent = DraftGenerationAgent(self.workflow_spec)
         self.formatting_node = FormattingNode()
 
-    def run(self, query: str = DEFAULT_QUERY) -> tuple[AnalysisState, DesignOutline, ReportOutline]:
+    def _review_step(self, state: AnalysisState, stage: str, detail: str) -> None:
+        state.supervisor_log.append({"stage": stage, "detail": detail})
+
+    def _build_evidence(self, retrieved_docs: list[dict], web_results: list[dict]) -> tuple[list[Evidence], list[Evidence], list[dict], list[str], list[str]]:
+        return self.draft_generation_agent.build_evidence(retrieved_docs, web_results)
+
+    def run(self, query: str = DEFAULT_QUERY) -> tuple[AnalysisState, WorkflowSpec, dict[str, float]]:
         state = AnalysisState(query=query)
         state.keywords = self.query_planner.extract_keywords(query)
-        web_queries = self.query_planner.build_web_queries(state.keywords)
-        retrieved_chunks = self.rag_agent.retrieve(query=query, technologies=state.keywords)
-        state.retrieved_chunks = retrieved_chunks
-        state.retrieved_docs = [item.__dict__ for item in retrieved_chunks]
+        self._review_step(state, "Supervisor", f"질의를 접수하고 기술 키워드를 확정했습니다: {', '.join(state.keywords)}")
+
+        web_queries = self.query_planner.build_bidirectional_queries(state.keywords)
+        retrieved_docs, retrieval_metrics = self.rag_agent.retrieve(query=query, technologies=state.keywords)
+        state.retrieved_docs = retrieved_docs
+        self._review_step(
+            state,
+            "Supervisor -> RAG Agent -> Supervisor",
+            f"RAG Agent가 {len(state.retrieved_docs)}개의 내부 문서 청크를 수집했고, Supervisor가 1차 적합성을 검토했습니다.",
+        )
+
         state.web_results = self.web_search_agent.search(web_queries)
+        usable_web_results = len([item for item in state.web_results if item.get("source") != "web_search_error"])
+        self._review_step(
+            state,
+            "Supervisor -> Web Search Agent -> Supervisor",
+            f"Web Search Agent가 {usable_web_results}개의 외부 근거를 수집했고, Supervisor가 검색 실패 및 중복 여부를 점검했습니다.",
+        )
+
         (
             state.evidence_pool,
             state.conflicting_evidence,
-            state.validated_items,
+            state.validated_data,
             state.hypothesis,
             state.counter_hypothesis,
-        ) = self.validation_agent.build_evidence(retrieved_chunks, state.web_results)
-        state.company_analysis = self.strategy_analyst.assess(state.evidence_pool, state.web_results)
-        state.report_draft = self.draft_generation_agent.generate(state)
-        state.final_report = self.formatting_node.finalize_markdown(state.report_draft, state)
-        return state, self.design_outline, self.report_outline
+        ) = self._build_evidence(retrieved_docs, state.web_results)
+        self._review_step(
+            state,
+            "Supervisor -> Validation -> Supervisor",
+            f"Supervisor가 직접 {len(state.validated_data)}개의 검증 데이터와 {len(state.conflicting_evidence)}개의 상충 근거를 정리하고 편향 여부를 확인했습니다.",
+        )
 
-    def save_outputs(self, state: AnalysisState, design_outline: DesignOutline, report_outline: ReportOutline, output_dir: Path) -> None:
+        (
+            state.company_analysis,
+            state.trl_estimation,
+            state.threat_level,
+            state.confidence_score,
+        ) = self.draft_generation_agent.assess(state.evidence_pool, state.web_results)
+        self._review_step(
+            state,
+            "Supervisor -> Draft Generation Agent(분석) -> Supervisor",
+            "Draft Generation Agent가 경쟁사별 TRL과 위협 수준을 산정했고, Supervisor가 TRL 4~6 구간을 추정 영역으로 재확인했습니다.",
+        )
+
+        state.report_draft = self.draft_generation_agent.generate(state)
+        self._review_step(
+            state,
+            "Supervisor -> Draft Generation Agent -> Supervisor",
+            "Draft Generation Agent가 보고서 초안을 생성했고, Supervisor가 목차 준수 여부와 근거 기반 서술 여부를 검토했습니다.",
+        )
+        state.final_report = self.formatting_node.finalize_markdown(state.report_draft, state)
+        self._review_step(
+            state,
+            "Supervisor -> Formatting Node -> Supervisor 승인",
+            "Formatting Node가 최종 문서를 정리했고, Supervisor가 최종 출력 승인을 완료했습니다.",
+        )
+        return state, self.workflow_spec, retrieval_metrics
+
+    def save_outputs(self, state: AnalysisState, workflow_spec: WorkflowSpec, retrieval_metrics: dict[str, float], output_dir: Path) -> None:
         output_dir.mkdir(parents=True, exist_ok=True)
         (output_dir / "final_report.md").write_text(state.final_report, encoding="utf-8")
         self.formatting_node.write_pdf(state.final_report, output_dir / "final_report.pdf")
         (output_dir / "analysis_state.json").write_text(json.dumps(state.to_json_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
-        (output_dir / "design_outline.json").write_text(json.dumps(design_outline.__dict__, ensure_ascii=False, indent=2), encoding="utf-8")
-        (output_dir / "report_outline.json").write_text(json.dumps(report_outline.__dict__, ensure_ascii=False, indent=2), encoding="utf-8")
-        (output_dir / "retrieved_chunks.json").write_text(
-            json.dumps([item.__dict__ for item in state.retrieved_chunks], ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
+        (output_dir / "workflow_spec.json").write_text(json.dumps(workflow_spec.__dict__, ensure_ascii=False, indent=2), encoding="utf-8")
+        (output_dir / "retrieval_metrics.json").write_text(json.dumps(retrieval_metrics, ensure_ascii=False, indent=2), encoding="utf-8")

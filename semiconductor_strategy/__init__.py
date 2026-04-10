@@ -1,1 +1,2 @@
-"""Semiconductor strategy report generator."""
+"""Semiconductor strategy agent package."""
+

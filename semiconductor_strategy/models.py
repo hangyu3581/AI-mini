@@ -9,7 +9,10 @@ class RetrievedChunk:
     page: int
     technology: str
     company: str
-    score: float
+    dense_score: float
+    bm25_score: float
+    hybrid_score: float
+    rerank_score: float
     text: str
 
 
@@ -20,41 +23,35 @@ class Evidence:
     technology: str
     claim: str
     stance: str
-    score: float
+    confidence: float
     detail: str
+    source_type: str
 
 
 @dataclass
 class CompanyAssessment:
     company: str
     technology: str
-    maturity_score: float
     trl: str
     threat_level: str
-    confidence: float
+    confidence_score: float
+    evidence_count: int
     summary: str
     evidence_summary: list[str] = field(default_factory=list)
     risk_summary: list[str] = field(default_factory=list)
 
 
 @dataclass
-class DesignOutline:
-    workflow_goal: str
+class WorkflowSpec:
+    goal: str
     success_criteria: list[str]
     tasks: list[str]
     control_strategy: list[str]
     structure: list[str]
-    state_fields: list[str]
+    state_schema: dict[str, str]
     graph_flow: list[str]
-
-
-@dataclass
-class ReportOutline:
-    summary_rule: str
-    major_sections: list[str]
-    required_points: list[str]
-    trl_notes: list[str]
-    limitation_notes: list[str]
+    embedding_model: str
+    retrieval_technique: str
 
 
 @dataclass
@@ -62,14 +59,17 @@ class AnalysisState:
     query: str
     keywords: list[str] = field(default_factory=list)
     retrieved_docs: list[dict] = field(default_factory=list)
-    retrieved_chunks: list[RetrievedChunk] = field(default_factory=list)
     web_results: list[dict] = field(default_factory=list)
-    evidence_pool: list[Evidence] = field(default_factory=list)
-    conflicting_evidence: list[Evidence] = field(default_factory=list)
-    validated_items: list[dict] = field(default_factory=list)
+    validated_data: list[dict] = field(default_factory=list)
     hypothesis: list[str] = field(default_factory=list)
     counter_hypothesis: list[str] = field(default_factory=list)
+    evidence_pool: list[Evidence] = field(default_factory=list)
+    conflicting_evidence: list[Evidence] = field(default_factory=list)
     company_analysis: dict[str, dict[str, CompanyAssessment]] = field(default_factory=dict)
+    trl_estimation: dict[str, dict[str, str]] = field(default_factory=dict)
+    threat_level: dict[str, dict[str, str]] = field(default_factory=dict)
+    confidence_score: dict[str, dict[str, float]] = field(default_factory=dict)
+    supervisor_log: list[dict[str, str]] = field(default_factory=list)
     report_draft: str = ""
     final_report: str = ""
 
@@ -81,14 +81,18 @@ class AnalysisState:
         return {
             "query": self.query,
             "keywords": self.keywords,
-            "retrieved_docs": [asdict(item) for item in self.retrieved_chunks],
+            "retrieved_docs": self.retrieved_docs,
             "web_results": self.web_results,
-            "evidence_pool": [asdict(item) for item in self.evidence_pool],
-            "conflicting_evidence": [asdict(item) for item in self.conflicting_evidence],
-            "validated_items": self.validated_items,
+            "validated_data": self.validated_data,
             "hypothesis": self.hypothesis,
             "counter_hypothesis": self.counter_hypothesis,
+            "evidence_pool": [asdict(item) for item in self.evidence_pool],
+            "conflicting_evidence": [asdict(item) for item in self.conflicting_evidence],
             "company_analysis": company_analysis,
+            "trl_estimation": self.trl_estimation,
+            "threat_level": self.threat_level,
+            "confidence_score": self.confidence_score,
+            "supervisor_log": self.supervisor_log,
             "report_draft": self.report_draft,
             "final_report": self.final_report,
         }
